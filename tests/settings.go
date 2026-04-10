@@ -1,7 +1,7 @@
 package tests
 
-var Port = 7540
-var DBFile = "../scheduler.db"
-var FullNextDate = false
-var Search = false
-var Token = ``
+const Port = 7540
+const DBFile = "../scheduler.db"
+const FullNextDate = true
+const Search = true
+const Token = ""
