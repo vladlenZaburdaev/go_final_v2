@@ -5,12 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
+	"go_final_project/internal/nextdate"
 	"go_final_project/pkg/db"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -46,46 +47,48 @@ func RegisterHandlers(mux *http.ServeMux) {
 func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		pass := os.Getenv("TODO_PASSWORD")
-
 		if pass == "" {
 			pass = "1234vvv"
 		}
 
-		if len(pass) > 0 {
-			cookie, err := r.Cookie("token")
-			if err != nil {
-				http.Error(w, "Authentification required", http.StatusUnauthorized)
-				return
-			}
+		if len(pass) == 0 {
+			next(w, r)
+			return
+		}
 
-			claims := &Claims{}
-			token, err := jwt.ParseWithClaims(cookie.Value, claims, func(t *jwt.Token) (interface{}, error) {
-				return []byte("1234vvv"), nil
-			})
+		cookie, err := r.Cookie("token")
+		if err != nil {
+			renderError(w, "Authentication required", http.StatusUnauthorized)
+			return
+		}
 
-			if err != nil || !token.Valid {
-				http.Error(w, "Authentification required", http.StatusUnauthorized)
-				return
-			}
+		claims := &Claims{}
+		token, err := jwt.ParseWithClaims(cookie.Value, claims, func(t *jwt.Token) (interface{}, error) {
+			return []byte("1234vvv"), nil
+		})
 
-			hash := sha256.Sum256([]byte(pass))
-			expectedHash := hex.EncodeToString(hash[:])
+		if err != nil || !token.Valid {
+			renderError(w, "Authentication required", http.StatusUnauthorized)
+			return
+		}
 
-			if claims.PasswordHash != expectedHash {
-				http.Error(w, "Authentification required", http.StatusUnauthorized)
-				return
-			}
+		hash := sha256.Sum256([]byte(pass))
+		expectedHash := hex.EncodeToString(hash[:])
+
+		if claims.PasswordHash != expectedHash {
+			renderError(w, "Authentication required", http.StatusUnauthorized)
+			return
 		}
 		next(w, r)
 	}
 }
+
 func tasksHandler(w http.ResponseWriter, r *http.Request) {
 	search := r.URL.Query().Get("search")
 
 	tasks, err := db.Tasks(50, search)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		renderError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -102,16 +105,15 @@ func taskHandler(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		id := r.URL.Query().Get("id")
 		if id == "" {
-			renderError(w, "ID not specified")
+			renderError(w, "ID not specified", http.StatusBadRequest)
 			return
 		}
 		task, err := db.GetTask(id)
 		if err != nil {
-			renderError(w, err.Error())
+			renderError(w, err.Error(), http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(task)
+		sendResponse(w, task, http.StatusOK)
 
 	case http.MethodPost:
 		createTask(w, r)
@@ -122,42 +124,35 @@ func taskHandler(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		id := r.URL.Query().Get("id")
 		if id == "" {
-			renderError(w, "ID not specified")
+			renderError(w, "ID not specified", http.StatusBadRequest)
 			return
 		}
-		err := db.DeleteTask(id)
-		if err != nil {
-			renderError(w, err.Error())
+		if err := db.DeleteTask(id); err != nil {
+			renderError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{})
+		sendResponse(w, map[string]interface{}{}, http.StatusOK)
 
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		renderError(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
-}
-
-func renderError(w http.ResponseWriter, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
 func createTask(w http.ResponseWriter, r *http.Request) {
 	var req TaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		renderError(w, "Error deserializing JSON")
+		renderError(w, "Error deserializing JSON", http.StatusBadRequest)
 		return
 	}
 
 	if req.Title == "" {
-		renderError(w, "The issue title is not specified")
+		renderError(w, "The issue title is not specified", http.StatusBadRequest)
 		return
 	}
 
 	finalDate, err := validateAndFormatDate(req.Date, req.Repeat)
 	if err != nil {
-		renderError(w, err.Error())
+		renderError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -168,29 +163,28 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 		Repeat:  req.Repeat,
 	})
 	if err != nil {
-		renderError(w, err.Error())
+		renderError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"id": strconv.FormatInt(id, 10)})
+	sendResponse(w, map[string]string{"id": strconv.FormatInt(id, 10)}, http.StatusOK)
 }
 
 func updateTask(w http.ResponseWriter, r *http.Request) {
 	var req TaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		renderError(w, "Error deserializing JSON")
+		renderError(w, "Error deserializing JSON", http.StatusBadRequest)
 		return
 	}
 
 	if req.ID == "" || req.Title == "" {
-		renderError(w, "No ID or title specified")
+		renderError(w, "No ID or title specified", http.StatusBadRequest)
 		return
 	}
 
 	finalDate, err := validateAndFormatDate(req.Date, req.Repeat)
 	if err != nil {
-		renderError(w, err.Error())
+		renderError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -202,17 +196,15 @@ func updateTask(w http.ResponseWriter, r *http.Request) {
 		Repeat:  req.Repeat,
 	})
 	if err != nil {
-		renderError(w, err.Error())
+		renderError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{})
+	sendResponse(w, map[string]interface{}{}, http.StatusOK)
 }
 
 func validateAndFormatDate(reqDate, repeat string) (string, error) {
 	now := time.Now().Truncate(24 * time.Hour)
-
 	if reqDate == "" {
 		return now.Format(dateFormat), nil
 	}
@@ -226,51 +218,49 @@ func validateAndFormatDate(reqDate, repeat string) (string, error) {
 		if repeat == "" {
 			return now.Format(dateFormat), nil
 		}
-		next, err := NextDate(now, reqDate, repeat)
+		next, err := nextdate.NextDate(now, reqDate, repeat)
 		if err != nil {
 			return "", err
 		}
 		return next, nil
 	}
-
 	return reqDate, nil
 }
 
 func doneTaskHandler(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if id == "" {
-		renderError(w, "ID not specified")
+		renderError(w, "ID not specified", http.StatusBadRequest)
 		return
 	}
 
 	task, err := db.GetTask(id)
 	if err != nil {
-		renderError(w, "Issue not found")
+		renderError(w, "Issue not found", http.StatusBadRequest)
 		return
 	}
 
 	if task.Repeat == "" {
 		err = db.DeleteTask(id)
 		if err != nil {
-			renderError(w, err.Error())
+			renderError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	} else {
-		next, err := NextDate(time.Now(), task.Date, task.Repeat)
+		next, err := nextdate.NextDate(time.Now(), task.Date, task.Repeat)
 		if err != nil {
-			renderError(w, "Error in calculating the next date: "+err.Error())
+			renderError(w, "Error in calculating the next date: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 
 		err = db.UpdateTaskDate(id, next)
 		if err != nil {
-			renderError(w, err.Error())
+			renderError(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{})
+	sendResponse(w, map[string]interface{}{}, http.StatusOK)
 }
 
 func signInHandler(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +268,7 @@ func signInHandler(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		renderError(w, "Error deserializing JSON")
+		renderError(w, "Error deserializing JSON", http.StatusBadRequest)
 		return
 	}
 
@@ -287,7 +277,7 @@ func signInHandler(w http.ResponseWriter, r *http.Request) {
 		expectedPass = "1234vvv"
 	}
 	if req.Password != expectedPass {
-		renderError(w, "Invalid password")
+		renderError(w, "Invalid password", http.StatusBadRequest)
 		return
 	}
 
@@ -304,12 +294,11 @@ func signInHandler(w http.ResponseWriter, r *http.Request) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signedToken, err := token.SignedString([]byte("1234vvv"))
 	if err != nil {
-		renderError(w, "Token generation error")
+		renderError(w, "Token generation error", http.StatusBadRequest)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"token": signedToken})
+	sendResponse(w, map[string]string{"token": signedToken}, http.StatusOK)
 }
 
 func nextDateHandler(w http.ResponseWriter, r *http.Request) {
@@ -323,7 +312,7 @@ func nextDateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	next, err := NextDate(now, dateStr, repeat)
+	next, err := nextdate.NextDate(now, dateStr, repeat)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -333,153 +322,14 @@ func nextDateHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(next))
 }
 
-func NextDate(now time.Time, dstart string, repeat string) (string, error) {
-	if repeat == "" {
-		return "", fmt.Errorf("cannot be empty")
+func sendResponse(w http.ResponseWriter, data interface{}, statusCode int) {
+	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+	w.WriteHeader(statusCode)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		log.Printf("Error encoding JSON: %v", err)
 	}
-
-	date, err := time.Parse(dateFormat, dstart)
-	if err != nil {
-		return "", fmt.Errorf("incorrect date format")
-	}
-
-	parts := strings.Split(repeat, " ")
-	rule := parts[0]
-
-	var res string
-	switch rule {
-	case "y":
-		res = nextYear(now, date)
-	case "d":
-		if len(parts) < 2 {
-			return "", fmt.Errorf("the number of days is not specified")
-		}
-		days, err := strconv.Atoi(parts[1])
-		if err != nil || days > 400 || days <= 0 {
-			return "", fmt.Errorf("incorrect number of days")
-		}
-		res = nextDays(now, date, days)
-	case "w":
-		if len(parts) < 2 {
-			return "", fmt.Errorf("week days not specified")
-		}
-		res = nextWeek(now, date, parts[1])
-	case "m":
-		if len(parts) < 2 {
-			return "", fmt.Errorf("month days not specified")
-		}
-		months := ""
-		if len(parts) > 2 {
-			months = parts[2]
-		}
-		res = nextMonth(now, date, parts[1], months)
-	default:
-		return "", fmt.Errorf("unsupported rule")
-	}
-
-	if res == "" {
-		return "", fmt.Errorf("invalid repeat rule values")
-	}
-	return res, nil
 }
 
-func contains(s []int, e int) bool {
-	for _, a := range s {
-		if a == e {
-			return true
-		}
-	}
-	return false
-}
-
-func nextWeek(now time.Time, date time.Time, weekdaysStr string) string {
-	daysParts := strings.Split(weekdaysStr, ",")
-	var weekdays []int
-	for _, p := range daysParts {
-		d, err := strconv.Atoi(strings.TrimSpace(p))
-		if err != nil || d < 1 || d > 7 {
-			return ""
-		}
-		if d == 7 {
-			d = 0
-		}
-		weekdays = append(weekdays, d)
-	}
-
-	nextDate := date
-	for i := 0; i < 3650; i++ {
-		nextDate = nextDate.AddDate(0, 0, 1)
-		if contains(weekdays, int(nextDate.Weekday())) && nextDate.After(now) {
-			return nextDate.Format(dateFormat)
-		}
-	}
-	return ""
-}
-
-func nextMonth(now time.Time, date time.Time, daysStr string, monthsStr string) string {
-	parseList := func(s string, min, max int) ([]int, bool) {
-		var res []int
-		if s == "" {
-			return res, true
-		}
-		parts := strings.Split(s, ",")
-		for _, p := range parts {
-			val, err := strconv.Atoi(strings.TrimSpace(p))
-			if err != nil || val < min || val > max || val == 0 {
-				return nil, false
-			}
-			res = append(res, val)
-		}
-		return res, true
-	}
-
-	targetDays, okDays := parseList(daysStr, -2, 31)
-	targetMonths, okMonths := parseList(monthsStr, 1, 12)
-
-	if !okDays || !okMonths || len(targetDays) == 0 {
-		return ""
-	}
-
-	nextDate := date
-	for i := 0; i < 3650; i++ {
-		nextDate = nextDate.AddDate(0, 0, 1)
-
-		if len(targetMonths) > 0 && !contains(targetMonths, int(nextDate.Month())) {
-			continue
-		}
-
-		dayMatch := false
-		lastDay := time.Date(nextDate.Year(), nextDate.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
-
-		for _, d := range targetDays {
-			if d > 0 && nextDate.Day() == d {
-				dayMatch = true
-			} else if d < 0 {
-				if nextDate.Day() == lastDay+d+1 {
-					dayMatch = true
-				}
-			}
-		}
-
-		if dayMatch && nextDate.After(now) {
-			return nextDate.Format(dateFormat)
-		}
-	}
-	return ""
-}
-
-func nextYear(now time.Time, date time.Time) string {
-	nextDate := date.AddDate(1, 0, 0)
-	for !nextDate.After(now) {
-		nextDate = nextDate.AddDate(1, 0, 0)
-	}
-	return nextDate.Format(dateFormat)
-}
-
-func nextDays(now time.Time, date time.Time, days int) string {
-	nextDate := date.AddDate(0, 0, days)
-	for !nextDate.After(now) {
-		nextDate = nextDate.AddDate(0, 0, days)
-	}
-	return nextDate.Format(dateFormat)
+func renderError(w http.ResponseWriter, msg string, statusCode int) {
+	sendResponse(w, map[string]string{"error": msg}, statusCode)
 }

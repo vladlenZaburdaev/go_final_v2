@@ -81,43 +81,6 @@ func AddTask(task *Task) (int64, error) {
 	return id, nil
 }
 
-func NextDate(now time.Time, date string, repeat string) (string, error) {
-	if repeat == "" {
-		return "", fmt.Errorf("repeat rule is empty")
-	}
-
-	t, err := time.Parse("20060102", date)
-	if err != nil {
-		return "", err
-	}
-
-	nowDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-
-	for {
-		if repeat == "y" {
-			t = t.AddDate(1, 0, 0)
-		} else if len(repeat) > 2 && repeat[:2] == "d " {
-			daysStr := repeat[2:]
-			days, err := strconv.Atoi(daysStr)
-			if err != nil {
-				return "", fmt.Errorf("invalid days format")
-			}
-			if days > 400 {
-				return "", fmt.Errorf("days limit exceeded")
-			}
-			t = t.AddDate(0, 0, days)
-		} else {
-			return "", fmt.Errorf("unsupported repeat format")
-		}
-
-		if !t.Before(nowDate) {
-			break
-		}
-	}
-
-	return t.Format("20060102"), nil
-}
-
 func Tasks(limit int, search string) ([]Task, error) {
 	var rows *sql.Rows
 	var err error
@@ -126,7 +89,6 @@ func Tasks(limit int, search string) ([]Task, error) {
 		rows, err = DB.Query("SELECT id, date, title, comment, repeat FROM scheduler ORDER BY date LIMIT ?", limit)
 	} else {
 		parsedDate, errDate := time.Parse("02.01.2006", search)
-
 		if errDate == nil {
 			rows, err = DB.Query("SELECT id, date, title, comment, repeat FROM scheduler WHERE date = ? ORDER BY date LIMIT ?",
 				parsedDate.Format("20060102"), limit)
@@ -145,11 +107,21 @@ func Tasks(limit int, search string) ([]Task, error) {
 	var tasks []Task
 	for rows.Next() {
 		var t Task
-		err := rows.Scan(&t.ID, &t.Date, &t.Title, &t.Comment, &t.Repeat)
+		var idInt int64
+		err := rows.Scan(&idInt, &t.Date, &t.Title, &t.Comment, &t.Repeat)
 		if err != nil {
 			return nil, err
 		}
+		t.ID = strconv.FormatInt(idInt, 10)
 		tasks = append(tasks, t)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if tasks == nil {
+		tasks = []Task{}
 	}
 
 	return tasks, nil
